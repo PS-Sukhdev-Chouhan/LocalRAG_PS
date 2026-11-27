@@ -89,6 +89,35 @@ The scraper converts each non-empty CSV/Excel row to a JSONL record containing `
 
 The ingestion script **deletes the existing `DATABASE_LOCATION` directory before creating the vector store**. Running it rebuilds the database from the current `datasets/data.txt`; back up the directory first if its contents matter.
 
+## Update a CSV and validate the results
+
+When you edit the current CSV, the workflow reloads it on the next scraper run. If you add another CSV or move the file, update `LOCAL_FILES` in `.env` first. Keep `DATA_SOURCE=local`.
+
+From the project root, stop the chatbot if it is running, then run these steps in order:
+
+```powershell
+# Convert the CSV rows into datasets/data.txt
+python 1_scraping_wikipedia_free.py
+
+# Rebuild the Chroma database from the updated data
+python 2_chunking_embedding_ingestion.py
+
+# Search for a known item in the updated data
+python example_retriever.py "Who starred in Jawan?"
+
+# Start the chatbot against the rebuilt database
+streamlit run 3_chatbot.py
+```
+
+To validate the update:
+
+1. Confirm the scraper reports that it saved records to `datasets/data.txt` (or the folder set by `DATASET_STORAGE_FOLDER`). You can open that JSONL file and check that the edited or added row appears.
+2. Check that ingestion completes without errors. It prints each source URL as it processes the records.
+3. Search for a specific changed or newly added record with `example_retriever.py`. Confirm the expected content and CSV source appear near the top of the results.
+4. Ask the chatbot about the same record and confirm the answer matches the CSV and includes its source. Restart the chatbot after ingestion so it uses the rebuilt database.
+
+The ingestion step recreates the **entire** Chroma database; it does not update only the changed CSV rows. Back up the existing database first if you need to preserve it.
+
 ## Run the Bright Data workflow
 
 1. Set `DATA_SOURCE=web`, configure the Bright Data key and snapshot path in `.env`, and ensure `keywords.xlsx` has `Keyword` and `Pages` columns.
