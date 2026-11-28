@@ -1,19 +1,18 @@
 # import basics
 import os
+from pathlib import PureWindowsPath
+from urllib.parse import unquote, urlparse
 from dotenv import load_dotenv
 
 # import streamlit
 import streamlit as st
 
 # import langchain
-from langchain.agents import AgentExecutor
 from langchain_chroma import Chroma
 from langchain_ollama import OllamaEmbeddings
 from langchain.chat_models import init_chat_model
 from langchain_core.messages import AIMessage, HumanMessage
-from langchain.agents import create_tool_calling_agent
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
-from langchain_core.tools import tool
 
 # load environment variables
 load_dotenv()  
@@ -44,49 +43,65 @@ llm = init_chat_model(
        
 
 
-# Tool calling agents need message placeholders for chat history and tool results.
-prompt = ChatPromptTemplate.from_messages(
+answer_prompt = ChatPromptTemplate.from_messages(
     [
         (
             "system",
-            "You are a helpful assistant. Use the retrieve tool to find relevant "
-            "information, then answer concisely based on the retrieved content. "
-            'If you cannot find the answer, say "I don\'t know" and do not provide a source. '
-            "For each factual answer, include its source in the format: Source: source_url.",
+            "You are a helpful assistant answering questions about the supplied context. "
+            "Use only the context to answer. Write a concise, readable answer in plain text; "
+            "do not return JSON, code, or tool-call text. If the context does not contain "
+            'the answer, say "I don\'t know" and do not provide a source. Cite each factual '
+            "answer with the source label shown in the context.\n\n"
+            "Retrieved context:\n{context}",
         ),
         MessagesPlaceholder(variable_name="chat_history"),
         ("human", "{input}"),
-        MessagesPlaceholder(variable_name="agent_scratchpad"),
     ]
 )
 
+def answer_question(question, chat_history):
+    """Retrieve relevant chunks, then ask the chat model to answer from them."""
+    retrieved_docs = vector_store.similarity_search(question, k=2)
+    if not retrieved_docs:
+        return "I don't know."
 
-# creating the retriever tool
-@tool
-def retrieve(query: str):
-    """Retrieve information related to a query."""
-    retrieved_docs = vector_store.similarity_search(query, k=2)
+    def source_label(source):
+        parsed = urlparse(source)
+        if parsed.scheme.lower() == "file":
+            return PureWindowsPath(unquote(parsed.path)).name
+        if "://" not in source:
+            return PureWindowsPath(source).name
+        return source
 
-    serialized = ""
-
+    context_parts = []
+    sources = dict.fromkeys(
+        source_label(doc.metadata["source"])
+        for doc in retrieved_docs
+        if doc.metadata.get("source")
+    )
     for doc in retrieved_docs:
-        source = doc.metadata.get("source", "Unknown")
-        serialized += f"Source: {source}\nContent: {doc.page_content}\n\n"
-
-    return serialized
-
-# combining all tools
-tools = [retrieve]
-
-# initiating the agent
-agent = create_tool_calling_agent(llm, tools, prompt)
-
-# create the agent executor
-agent_executor = AgentExecutor(agent=agent, tools=tools, verbose=True)
+        source = doc.metadata.get("source")
+        label = source_label(source) if source else "Unknown"
+        context_parts.append(
+            f"Source: {label}\nContent: {doc.page_content}"
+        )
+    context = "\n\n".join(context_parts)
+    response = llm.invoke(
+        answer_prompt.format_messages(
+            input=question,
+            chat_history=chat_history,
+            context=context,
+        )
+    )
+    answer = response.content.strip()
+    if answer.lower().rstrip(".") != "i don't know":
+        if sources:
+            answer += "\n\n" + "\n".join(f"Source: {source}" for source in sources)
+    return answer
 
 # initiating streamlit app
-st.set_page_config(page_title="Agentic RAG Chatbot", page_icon="🦜")
-st.title("🦜 Agentic RAG Chatbot")
+st.set_page_config(page_title="Local RAG Chatbot", page_icon="🦜")
+st.title("🦜 Local RAG Chatbot")
 
 # initialize chat history
 if "messages" not in st.session_state:
@@ -118,9 +133,7 @@ if user_question:
 
 
     # invoking the agent
-    result = agent_executor.invoke({"input": user_question, "chat_history": chat_history})
-
-    ai_message = result["output"]
+    ai_message = answer_question(user_question, chat_history)
 
     # adding the response from the llm to the screen (and chat)
     with st.chat_message("assistant"):
