@@ -4,3 +4,5 @@ __pycache__/
 /datasets
 /chroma_db
 snapshot.txt
+.csv_sync.lock
+csv_sync.log

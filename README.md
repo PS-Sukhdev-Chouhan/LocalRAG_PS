@@ -7,6 +7,7 @@ A local retrieval-augmented generation (RAG) demo. The project can collect sourc
 - `1_scraping_wikipedia.py` — collects data through Bright Data in `web` mode, or delegates to the local-file loader in `local` mode.
 - `1_scraping_wikipedia_free.py` — loads CSV/Excel files in local mode or fetches Wikipedia articles using the keywords in `keywords.xlsx` in web mode. It writes JSON Lines to `datasets/data.txt` (or the configured dataset folder).
 - `2_chunking_embedding_ingestion.py` — reads that JSONL file, splits records into chunks, embeds them, and stores them in Chroma.
+- `csv_sync.py` — incrementally reconciles configured local files into Chroma and can run daily on a schedule.
 - `3_chatbot.py` — Streamlit chatbot with a retrieval tool and chat history.
 - `example_retriever.py` — command-line vector search example.
 - `example_chunking.py`, `example_embedding.py` — standalone LangChain examples.
@@ -51,7 +52,7 @@ COLLECTION_NAME=localrag
 DATASET_STORAGE_FOLDER=./datasets/
 
 DATA_SOURCE=local
-LOCAL_FILES=testData/Hindi Movies Scraping Test Data.csv
+LOCAL_FILES=testData
 
 # Used only by the Bright Data workflow:
 BRIGHTDATA_API_KEY=
@@ -69,7 +70,12 @@ Settings:
 | `COLLECTION_NAME` | Chroma collection to use. Keep it consistent for ingestion and chatbot/retriever. |
 | `DATASET_STORAGE_FOLDER` | Directory for scraper output. Include a trailing slash or backslash; the ingestion script appends `data.txt` directly. |
 | `DATA_SOURCE` | `local` or `web`. Defaults to `web` when omitted. |
-| `LOCAL_FILES` | Local CSV/Excel file paths, separated by semicolons. Used when `DATA_SOURCE=local`. |
+| `LOCAL_FILES` | Local CSV/Excel paths, directories, or glob patterns separated by semicolons. Directories are scanned recursively, so new and removed files are detected automatically. Used when `DATA_SOURCE=local`. |
+| `CSV_SYNC_TIME` | Daily sync time in local 24-hour `HH:MM` format. Defaults to `02:00`. |
+| `CSV_SYNC_RETRY_MINUTES` | Minutes to wait before retrying a failed scheduled sync. Defaults to `5`. |
+| `CSV_SYNC_MANIFEST` | Path to the saved row fingerprints used to detect additions, edits, and deletions. |
+| `CSV_SYNC_LOG_FILE` | Append-only log file for sync results and failures. Defaults to `csv_sync.log`. |
+| `CSV_ID_COLUMN` | Optional unique key column shared by the configured files. If unset, the sync tries `id`, `record_id`, `row_id`, `movie_name`, or `title`, then falls back to a content hash. |
 | `BRIGHTDATA_API_KEY` | Bright Data bearer token; required by `1_scraping_wikipedia.py` in web mode. |
 | `SNAPSHOT_STORAGE_FILE` | File used to save/read the Bright Data snapshot ID in web mode. |
 
@@ -77,46 +83,36 @@ Settings:
 
 ## Run the local-data workflow
 
-From the project root, with Ollama running and `.env` configured for `DATA_SOURCE=local`, run the free scraper directly:
+From the project root, with Ollama running and `.env` configured for `DATA_SOURCE=local`, run a one-time incremental sync:
 
 ```powershell
-python 1_scraping_wikipedia_free.py
-python 2_chunking_embedding_ingestion.py
+python csv_sync.py --once
 streamlit run 3_chatbot.py
 ```
 
-The scraper converts each non-empty CSV/Excel row to a JSONL record containing `url`, `title`, and `raw_text`. Supported input types are `.csv`, `.xls`, and `.xlsx`. `LOCAL_FILES` can contain more than one path, separated by semicolons.
+`LOCAL_FILES` accepts CSV, XLS, or XLSX paths, folders, and glob patterns separated by semicolons. A sync reads the configured files, compares stable row fingerprints with `CSV_SYNC_MANIFEST`, then adds new rows, replaces changed rows, and removes deleted rows and removed source files from the existing Chroma collection. Point `LOCAL_FILES` at a folder to discover files added or removed there automatically. It does not clear the database. The first sync also replaces any old vectors for those source files that were created by the previous full-rebuild workflow.
 
-The ingestion script **deletes the existing `DATABASE_LOCATION` directory before creating the vector store**. Running it rebuilds the database from the current `datasets/data.txt`; back up the directory first if its contents matter.
+The manifest is written only after all Chroma updates complete. Deterministic vector IDs make a retry safe after a partial failure. A lock prevents concurrent sync processes. Failed scheduled runs retry after `CSV_SYNC_RETRY_MINUTES` until successful.
 
-## Update a CSV and validate the results
+## Run automatic daily synchronization
 
-When you edit the current CSV, the workflow reloads it on the next scraper run. If you add another CSV or move the file, update `LOCAL_FILES` in `.env` first. Keep `DATA_SOURCE=local`.
-
-From the project root, stop the chatbot if it is running, then run these steps in order:
+Set `CSV_SYNC_TIME` in `.env` to the desired local time, then start the scheduler from the project root:
 
 ```powershell
-# Convert the CSV rows into datasets/data.txt
-python 1_scraping_wikipedia_free.py
-
-# Rebuild the Chroma database from the updated data
-python 2_chunking_embedding_ingestion.py
-
-# Search for a known item in the updated data
-python example_retriever.py "Who starred in Jawan?"
-
-# Start the chatbot against the rebuilt database
-streamlit run 3_chatbot.py
+python csv_sync.py
 ```
 
-To validate the update:
+The scheduler syncs immediately at startup to catch changes made while it was stopped, then syncs once per day at `CSV_SYNC_TIME`. Leave this process running for scheduled runs. To start it automatically after a Windows restart, create a Windows Task Scheduler task that runs `python csv_sync.py` at logon/startup with the project root as its working directory.
 
-1. Confirm the scraper reports that it saved records to `datasets/data.txt` (or the folder set by `DATASET_STORAGE_FOLDER`). You can open that JSONL file and check that the edited or added row appears.
-2. Check that ingestion completes without errors. It prints each source URL as it processes the records.
-3. Search for a specific changed or newly added record with `example_retriever.py`. Confirm the expected content and CSV source appear near the top of the results.
-4. Ask the chatbot about the same record and confirm the answer matches the CSV and includes its source. Restart the chatbot after ingestion so it uses the rebuilt database.
+To sync on demand from another terminal:
 
-The ingestion step recreates the **entire** Chroma database; it does not update only the changed CSV rows. Back up the existing database first if you need to preserve it.
+```powershell
+python csv_sync.py --once
+```
+
+Use `CSV_ID_COLUMN` to name a column whose values uniquely identify rows in every configured file. The included sample uses `Movie_Name`. The sync also auto-detects common ID/title column names. If no unique key is available, it uses a hash of the row contents, so an edit is processed as a deletion plus an addition. Rows with an explicit or auto-detected ID must have non-empty, unique keys.
+
+After a successful sync, `python example_retriever.py "your query"` can search the updated collection. The Streamlit chatbot reads the same Chroma collection, so it does not need to be restarted after a sync.
 
 ## Run the Bright Data workflow
 
