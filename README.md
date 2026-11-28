@@ -7,7 +7,7 @@ A local retrieval-augmented generation (RAG) demo. The project can collect sourc
 - `1_scraping_wikipedia.py` — collects data through Bright Data in `web` mode, or delegates to the local-file loader in `local` mode.
 - `1_scraping_wikipedia_free.py` — loads CSV/Excel files in local mode or fetches Wikipedia articles using the keywords in `keywords.xlsx` in web mode. It writes JSON Lines to `datasets/data.txt` (or the configured dataset folder).
 - `2_chunking_embedding_ingestion.py` — reads that JSONL file, splits records into chunks, embeds them, and stores them in Chroma.
-- `csv_sync.py` — incrementally reconciles configured local files into Chroma and can run daily on a schedule.
+- `csv_sync.py` — fetches SharePoint files or reads local files, incrementally reconciles them into Chroma, and can run daily on a schedule.
 - `3_chatbot.py` — Streamlit chatbot with a retrieval tool and chat history.
 - `example_retriever.py` — command-line vector search example.
 - `example_chunking.py`, `example_embedding.py` — standalone LangChain examples.
@@ -53,6 +53,13 @@ DATASET_STORAGE_FOLDER=./datasets/
 
 DATA_SOURCE=local
 LOCAL_FILES=testData
+ENABLE_SHAREPOINT_SYNC=false
+SHAREPOINT_TENANT_ID=
+SHAREPOINT_CLIENT_ID=
+SHAREPOINT_CLIENT_SECRET=
+SHAREPOINT_FOLDER_URL=
+SHAREPOINT_CACHE_DIR=./datasets/sharepoint_cache
+CSV_SYNC_TIME=02:00
 
 # Used only by the Bright Data workflow:
 BRIGHTDATA_API_KEY=
@@ -69,28 +76,38 @@ Settings:
 | `DATABASE_LOCATION` | Directory where Chroma persists its database. |
 | `COLLECTION_NAME` | Chroma collection to use. Keep it consistent for ingestion and chatbot/retriever. |
 | `DATASET_STORAGE_FOLDER` | Directory for scraper output. Include a trailing slash or backslash; the ingestion script appends `data.txt` directly. |
-| `DATA_SOURCE` | `local` or `web`. Defaults to `web` when omitted. |
-| `LOCAL_FILES` | Local CSV/Excel paths, directories, or glob patterns separated by semicolons. Directories are scanned recursively, so new and removed files are detected automatically. Used when `DATA_SOURCE=local`. |
+| `DATA_SOURCE` | `local` or `web` for the scraper workflows. The CSV sync uses `ENABLE_SHAREPOINT_SYNC` to select its source. |
+| `LOCAL_FILES` | Local CSV/Excel paths, directories, or glob patterns separated by semicolons. Directories are scanned recursively and are used by `csv_sync.py` when SharePoint sync is disabled; they are also included when SharePoint sync is enabled. |
 | `CSV_SYNC_TIME` | Daily sync time in local 24-hour `HH:MM` format. Defaults to `02:00`. |
 | `CSV_SYNC_RETRY_MINUTES` | Minutes to wait before retrying a failed scheduled sync. Defaults to `5`. |
 | `CSV_SYNC_MANIFEST` | Path to the saved row fingerprints used to detect additions, edits, and deletions. |
 | `CSV_SYNC_LOG_FILE` | Append-only log file for sync results and failures. Defaults to `csv_sync.log`. |
 | `CSV_ID_COLUMN` | Optional unique key column shared by the configured files. If unset, the sync tries `id`, `record_id`, `row_id`, `movie_name`, or `title`, then falls back to a content hash. |
+| `SHAREPOINT_TENANT_ID` | Microsoft Entra tenant ID or verified tenant domain for app-only Graph authentication. |
+| `SHAREPOINT_CLIENT_ID` | Application (client) ID of the Entra app registration. |
+| `SHAREPOINT_CLIENT_SECRET` | Client secret for that app registration. Keep it in the ignored `.env` file. |
+| `SHAREPOINT_FOLDER_URL` | SharePoint folder sharing URL. The sync recursively fetches CSV, XLS, and XLSX files from it. |
+| `SHAREPOINT_CACHE_DIR` | Private local cache for downloaded source files. Defaults to `datasets/sharepoint_cache`. |
+| `ENABLE_SHAREPOINT_SYNC` | Set to `true` to fetch SharePoint files during `csv_sync.py`; defaults to `false`, which syncs local `LOCAL_FILES` only. |
 | `BRIGHTDATA_API_KEY` | Bright Data bearer token; required by `1_scraping_wikipedia.py` in web mode. |
 | `SNAPSHOT_STORAGE_FILE` | File used to save/read the Bright Data snapshot ID in web mode. |
 
 `keywords.xlsx` is used by the web scraping scripts and must contain `Keyword` and `Pages` columns. The Bright Data workflow also expects `BRIGHTDATA_API_KEY`, `SNAPSHOT_STORAGE_FILE`, and `DATASET_STORAGE_FOLDER` to be set.
 
+### SharePoint access setup
+
+Register an application in Microsoft Entra ID, add the Microsoft Graph **application** permission `Files.ReadWrite.All`, and grant tenant admin consent. Microsoft Graph currently requires this application permission for resolving sharing links through its Shares API. The sync code only lists and downloads files; it does not write to SharePoint. Microsoft documents the [client credentials flow](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-client-creds-grant-flow) and the [Shares API permissions and sharing-link encoding](https://learn.microsoft.com/en-us/graph/api/shares-get?view=graph-rest-1.0). Put the app's tenant ID, client ID, client secret, and the SharePoint folder sharing URL in the corresponding `.env` variables above. Do not paste secrets into source files or commit `.env`.
+
 ## Run the local-data workflow
 
-From the project root, with Ollama running and `.env` configured for `DATA_SOURCE=local`, run a one-time incremental sync:
+From the project root, with Ollama running and `.env` configured with `ENABLE_SHAREPOINT_SYNC=true`, run a one-time SharePoint fetch and incremental sync:
 
 ```powershell
 python csv_sync.py --once
 streamlit run 3_chatbot.py
 ```
 
-`LOCAL_FILES` accepts CSV, XLS, or XLSX paths, folders, and glob patterns separated by semicolons. A sync reads the configured files, compares stable row fingerprints with `CSV_SYNC_MANIFEST`, then adds new rows, replaces changed rows, and removes deleted rows and removed source files from the existing Chroma collection. Point `LOCAL_FILES` at a folder to discover files added or removed there automatically. It does not clear the database. The first sync also replaces any old vectors for those source files that were created by the previous full-rebuild workflow.
+When `ENABLE_SHAREPOINT_SYNC=true`, each sync downloads CSV, XLS, and XLSX files recursively from `SHAREPOINT_FOLDER_URL` into `SHAREPOINT_CACHE_DIR`, then compares row fingerprints with `CSV_SYNC_MANIFEST`. Local sources in `LOCAL_FILES` are included too. New rows are added, changed rows replaced, and deleted rows or files removed from the existing Chroma collection. It does not clear the database. Set the flag to `false` to sync only local `LOCAL_FILES`; this is the default.
 
 The manifest is written only after all Chroma updates complete. Deterministic vector IDs make a retry safe after a partial failure. A lock prevents concurrent sync processes. Failed scheduled runs retry after `CSV_SYNC_RETRY_MINUTES` until successful.
 
@@ -102,7 +119,7 @@ Set `CSV_SYNC_TIME` in `.env` to the desired local time, then start the schedule
 python csv_sync.py
 ```
 
-The scheduler syncs immediately at startup to catch changes made while it was stopped, then syncs once per day at `CSV_SYNC_TIME`. Leave this process running for scheduled runs. To start it automatically after a Windows restart, create a Windows Task Scheduler task that runs `python csv_sync.py` at logon/startup with the project root as its working directory.
+The scheduler syncs immediately at startup to catch changes made while it was stopped, then repeats once per day at `CSV_SYNC_TIME`. It fetches SharePoint only when `ENABLE_SHAREPOINT_SYNC=true`. Leave this process running for scheduled runs. To start it automatically after a Windows restart, create a Windows Task Scheduler task that runs `python csv_sync.py` at logon/startup with the project root as its working directory.
 
 To sync on demand from another terminal:
 

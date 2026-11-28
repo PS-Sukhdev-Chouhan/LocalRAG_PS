@@ -12,7 +12,9 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import time
+import base64
 from contextlib import contextmanager
 from datetime import datetime, time as datetime_time, timedelta
 from pathlib import Path
@@ -20,6 +22,7 @@ from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 import pandas as pd
+import requests
 from dotenv import load_dotenv
 from langchain_chroma import Chroma
 from langchain_ollama import OllamaEmbeddings
@@ -38,6 +41,8 @@ logging.basicConfig(
     handlers=[logging.StreamHandler(), logging.FileHandler(log_path, encoding="utf-8")],
 )
 LOGGER = logging.getLogger("csv_sync")
+GRAPH_ROOT = "https://graph.microsoft.com/v1.0"
+SUPPORTED_EXTENSIONS = {".csv", ".xls", ".xlsx"}
 SPLITTER = RecursiveCharacterTextSplitter(
     chunk_size=1000, chunk_overlap=200, length_function=len
 )
@@ -105,6 +110,157 @@ def configured_paths() -> list[Path]:
     if len(set(paths)) != len(paths):
         raise ValueError("LOCAL_FILES contains the same source path more than once")
     return paths
+
+
+def graph_token() -> str:
+    tenant_id = os.getenv("SHAREPOINT_TENANT_ID", "").strip()
+    client_id = os.getenv("SHAREPOINT_CLIENT_ID", "").strip()
+    client_secret = os.getenv("SHAREPOINT_CLIENT_SECRET", "")
+    missing = [
+        name for name, value in (
+            ("SHAREPOINT_TENANT_ID", tenant_id),
+            ("SHAREPOINT_CLIENT_ID", client_id),
+            ("SHAREPOINT_CLIENT_SECRET", client_secret),
+        ) if not value
+    ]
+    if missing:
+        raise ValueError("Missing SharePoint setting(s) in .env: " + ", ".join(missing))
+    try:
+        response = requests.post(
+            f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token",
+            data={
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "scope": "https://graph.microsoft.com/.default",
+                "grant_type": "client_credentials",
+            },
+            timeout=30,
+        )
+    except requests.RequestException:
+        raise RuntimeError("Could not contact Microsoft identity platform") from None
+    if not response.ok:
+        raise RuntimeError(
+            f"Microsoft token request failed ({response.status_code}): "
+            f"{response.text[:500]}"
+        )
+    token = response.json().get("access_token")
+    if not token:
+        raise RuntimeError("Microsoft token response did not include an access token")
+    return token
+
+
+def graph_get_json(url: str, token: str) -> dict[str, Any]:
+    try:
+        response = requests.get(
+            url,
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=60,
+        )
+    except requests.RequestException:
+        raise RuntimeError("Microsoft Graph request failed due to a network error") from None
+    if not response.ok:
+        try:
+            detail = response.json().get("error", {}).get("message", "")
+        except ValueError:
+            detail = ""
+        detail = f": {detail[:500]}" if detail else ""
+        raise RuntimeError(f"Microsoft Graph request failed ({response.status_code}){detail}")
+    return response.json()
+
+
+def graph_get_bytes(url: str, token: str) -> bytes:
+    try:
+        response = requests.get(
+            url,
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=120,
+        )
+    except requests.RequestException:
+        raise RuntimeError("SharePoint file download failed due to a network error") from None
+    if not response.ok:
+        raise RuntimeError(f"SharePoint file download failed ({response.status_code})")
+    return response.content
+
+
+def share_token(sharing_url: str) -> str:
+    encoded = base64.urlsafe_b64encode(sharing_url.encode("utf-8")).decode("ascii").rstrip("=")
+    return "u!" + encoded
+
+
+def list_folder_files(token: str, folder: dict[str, Any]) -> list[tuple[dict[str, Any], Path]]:
+    drive_id = folder.get("parentReference", {}).get("driveId")
+    folder_id = folder.get("id")
+    if not drive_id or not folder_id:
+        raise RuntimeError("SharePoint folder link did not resolve to a drive folder")
+    files: list[tuple[dict[str, Any], Path]] = []
+
+    def visit(item: dict[str, Any], relative: Path) -> None:
+        if "folder" in item:
+            endpoint = f"{GRAPH_ROOT}/drives/{drive_id}/items/{item['id']}/children?$select=id,name,file,folder"
+            while endpoint:
+                page = graph_get_json(endpoint, token)
+                for child in page.get("value", []):
+                    name = Path(str(child.get("name", ""))).name
+                    if name in {"", ".", ".."}:
+                        raise RuntimeError("SharePoint returned an invalid file name")
+                    visit(child, relative / name)
+                endpoint = page.get("@odata.nextLink", "")
+        elif "file" in item and Path(str(item.get("name", ""))).suffix.lower() in SUPPORTED_EXTENSIONS:
+            files.append((item, relative))
+
+    visit(folder, Path())
+    return files
+
+
+def refresh_sharepoint_cache() -> list[Path]:
+    sharing_url = os.getenv("SHAREPOINT_FOLDER_URL", "").strip().strip("\"'")
+    if not sharing_url:
+        raise ValueError("Set SHAREPOINT_FOLDER_URL to a SharePoint folder sharing link in .env")
+    token = graph_token()
+    encoded_share = requests.utils.quote(share_token(sharing_url), safe="!")
+    endpoint = (
+        f"{GRAPH_ROOT}/shares/{encoded_share}/driveItem"
+        "?$select=id,name,folder,file,parentReference"
+    )
+    folder = graph_get_json(endpoint, token)
+    if "folder" not in folder:
+        raise ValueError("SHAREPOINT_FOLDER_URL must link to a folder, not an individual file")
+    remote_files = list_folder_files(token, folder)
+    cache = Path(os.getenv("SHAREPOINT_CACHE_DIR", "datasets/sharepoint_cache"))
+    if not cache.is_absolute():
+        cache = ROOT / cache
+    cache = cache.resolve()
+    staging = cache.with_name(cache.name + ".download_stage")
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True, exist_ok=True)
+    staged_files: list[tuple[Path, Path]] = []
+    drive_id = folder["parentReference"]["driveId"]
+    for item, relative in remote_files:
+        staged_path = staging / relative
+        staged_path.parent.mkdir(parents=True, exist_ok=True)
+        download_url = f"{GRAPH_ROOT}/drives/{drive_id}/items/{item['id']}/content"
+        staged_path.write_bytes(graph_get_bytes(download_url, token))
+        staged_files.append((staged_path, cache / relative))
+
+    # Only modify the live cache after every remote file has been listed and downloaded.
+    cache.mkdir(parents=True, exist_ok=True)
+    expected = {destination.resolve() for _, destination in staged_files}
+    for staged_path, destination in staged_files:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        temporary = destination.with_name(destination.name + ".download_tmp")
+        shutil.copyfile(staged_path, temporary)
+        temporary.replace(destination)
+    for existing in cache.rglob("*"):
+        if existing.is_file() and existing.suffix.lower() in SUPPORTED_EXTENSIONS and existing.resolve() not in expected:
+            existing.unlink()
+    shutil.rmtree(staging)
+    LOGGER.info("Fetched %d SharePoint data file(s)", len(staged_files))
+    return sorted(
+        path.resolve()
+        for path in cache.rglob("*")
+        if path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS
+    )
 
 
 def canonical_json(value: Any) -> str:
@@ -216,9 +372,15 @@ def write_manifest(path: Path, manifest: dict[str, Any]) -> None:
 
 
 def sync_once() -> None:
-    if os.getenv("DATA_SOURCE", "local").strip().lower() != "local":
-        raise ValueError("CSV sync requires DATA_SOURCE=local")
+    sharepoint_enabled = os.getenv("ENABLE_SHAREPOINT_SYNC", "false").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
     paths = configured_paths()
+    if sharepoint_enabled:
+        paths = refresh_sharepoint_cache()
+        if os.getenv("LOCAL_FILES", "").strip():
+            paths.extend(configured_paths())
+        paths = sorted(set(paths))
     for path in paths:
         if not path.is_file():
             raise FileNotFoundError(f"Configured source file not found: {path}")
@@ -339,7 +501,9 @@ def scheduled_loop() -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Incrementally sync local CSV/Excel data to Chroma.")
+    parser = argparse.ArgumentParser(
+        description="Fetch configured source data and incrementally sync it to Chroma."
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--once", action="store_true", help="run one sync now and exit")
     mode.add_argument("--schedule", action="store_true", help="run at CSV_SYNC_TIME every day (default)")
