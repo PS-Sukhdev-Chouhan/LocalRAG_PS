@@ -3,6 +3,7 @@ venv
 .env
 __pycache__/
 /datasets
+/testData/Internal QA Attendence(Nov 2026).csv
 /chroma_db
 snapshot.txt
 .csv_sync.lock
