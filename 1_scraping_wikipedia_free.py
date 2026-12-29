@@ -30,13 +30,30 @@ if data_source not in {"local", "web"}:
     raise ValueError("DATA_SOURCE must be either 'local' or 'web'")
 
 if data_source == "local":
-    local_files = [
+    configured_paths = [
         Path(item.strip().strip('"\''))
         for item in os.getenv("LOCAL_FILES", "").split(";")
         if item.strip()
     ]
-    if not local_files:
+    if not configured_paths:
         raise ValueError("DATA_SOURCE=local requires at least one path in LOCAL_FILES")
+
+    supported_extensions = {".csv", ".xlsx", ".xls"}
+    local_files = []
+    for source_path in configured_paths:
+        if source_path.is_dir():
+            local_files.extend(
+                sorted(
+                    path for path in source_path.iterdir()
+                    if path.is_file() and path.suffix.lower() in supported_extensions
+                )
+            )
+        else:
+            local_files.append(source_path)
+    if not local_files:
+        raise ValueError(
+            "LOCAL_FILES did not contain any supported .csv, .xlsx, or .xls files"
+        )
 
     document_count = 0
     with open(output_file, "w", encoding="utf-8") as output:

@@ -1,0 +1,121 @@
+LocalRAG_PS - End-to-end chatbot code flow
+==========================================
+
+1. Prepare the local environment
+--------------------------------
+- Open PowerShell in the project root (the directory containing 3_chatbot.py,
+  requirements.txt, .env, and venv/).
+- The repository's virtual environment is at venv/. If it has not been created
+  yet, create it and install the pinned dependencies:
+
+    py -m venv venv
+    .\venv\Scripts\python.exe -m pip install -r requirements.txt
+
+- Configure .env with at least EMBEDDING_MODEL, CHAT_MODEL, MODEL_PROVIDER,
+  DATABASE_LOCATION, and COLLECTION_NAME. These values must agree with the
+  ingestion/sync setup. Ollama must be running and have the configured models.
+- The Chroma collection must already contain indexed data. The chatbot reads
+  that existing collection; it does not scrape or ingest source files itself.
+
+2. Start the app
+----------------
+- From the project root, run:
+
+    .\venv\Scripts\streamlit.exe run 3_chatbot.py
+
+- Streamlit starts a local web server and prints its address, normally
+  http://localhost:8501. Open that address in a browser.
+- Streamlit executes 3_chatbot.py to construct the page and its backend objects.
+
+3. Startup path in 3_chatbot.py
+-------------------------------
+- Imports Streamlit, LangChain, Chroma, Ollama embeddings, dotenv, and message
+  types used to represent user and assistant turns.
+- load_dotenv() reads project configuration from .env into environment variables.
+- OllamaEmbeddings(model=EMBEDDING_MODEL) configures query embedding generation.
+- Chroma(collection_name=COLLECTION_NAME, persist_directory=DATABASE_LOCATION,
+  embedding_function=embeddings) opens the persistent vector collection.
+- init_chat_model(CHAT_MODEL, model_provider=MODEL_PROVIDER, temperature=0)
+  creates the chat model used to write the final answer.
+- answer_prompt defines the system instructions, retrieved-context slot, chat
+  history slot, and current user-input slot. It instructs the model to answer
+  from context and say "I don't know" when context is insufficient.
+- st.set_page_config and st.title configure the browser page.
+- st.session_state.messages is initialized if this browser session has no
+  conversation yet. On subsequent Streamlit reruns, prior HumanMessage and
+  AIMessage objects are rendered again in order.
+- st.chat_input("How are you?") draws the prompt box. It returns the submitted
+  text as user_question when the user presses Enter or submits the prompt.
+
+4. Prompt routing: browser input to answer_question
+---------------------------------------------------
+- Streamlit reruns the script after the chat input is submitted.
+- The `if user_question:` block handles that submitted string.
+- The question is shown in a user chat bubble.
+- `chat_history = list(st.session_state.messages)` captures earlier turns
+  before the current user turn is appended. This makes the prior conversation
+  available when constructing the answer prompt.
+- `st.session_state.messages.append(HumanMessage(user_question))` saves this
+  user prompt so it appears on later reruns.
+- `answer_question(user_question, chat_history)` is the route from the UI into
+  retrieval and model generation.
+
+5. Retrieval and context preparation inside answer_question
+-----------------------------------------------------------
+- `vector_store.similarity_search(question, k=2)` sends the question to the
+  Chroma integration. The configured embedding function converts it into a
+  vector, and Chroma returns the two most similar indexed document chunks.
+- If no chunks are returned, the function immediately returns "I don't know."
+  No chat-model call is made in that case.
+- For each returned chunk, the source metadata is read. Local file paths and
+  file:// paths are reduced to their file name; web URLs are kept as URLs.
+- The function formats each retrieved chunk as a Source label and Content text,
+  then joins the entries into the `context` passed to the model.
+
+6. Answer generation and citation formatting
+---------------------------------------------
+- `answer_prompt.format_messages(...)` fills in the retrieved context, prior
+  chat_history, and current question (`input`).
+- `llm.invoke(...)` sends those messages to the configured model provider/model.
+  With the example configuration, LangChain calls the local Ollama chat model.
+- The returned message's content is stripped of surrounding whitespace.
+- If the answer is not "I don't know", source labels from retrieved documents
+  are appended as Source lines. The model is also instructed to cite evidence
+  in the answer itself.
+- `answer_question` returns the final answer string to the UI block.
+
+7. Answer back to the browser
+-----------------------------
+- The answer is rendered in an assistant chat bubble with `st.markdown`.
+- `AIMessage(ai_message)` is appended to `st.session_state.messages`.
+- On the next Streamlit rerun, the saved human and assistant messages are
+  replayed from session state, preserving the visible conversation in that
+  browser session.
+
+8. Where the Chroma data comes from (separate preparation workflows)
+---------------------------------------------------------------------
+- Local CSV/Excel incremental workflow: configure LOCAL_FILES and .env, then
+  run `.\venv\Scripts\python.exe csv_sync.py --once` from the project root.
+  csv_sync.py loads rows, chunks row content, embeds and upserts changed rows
+  into the configured Chroma collection, and records synchronization state.
+- JSONL workflow: run a scraper to create datasets/data.txt, then run
+  `.\venv\Scripts\python.exe 2_chunking_embedding_ingestion.py`. That script
+  reads JSONL records, splits raw_text into overlapping chunks, attaches source
+  and title metadata, and stores the chunks in Chroma.
+- Both workflows must use the same embedding model, database location, and
+  collection name that 3_chatbot.py uses. These are setup/ingestion steps and
+  are not triggered by a browser question.
+
+Request path at a glance
+------------------------
+Browser prompt
+  -> Streamlit st.chat_input
+  -> `if user_question` in 3_chatbot.py
+  -> answer_question(question, prior chat history)
+  -> Ollama embeddings for the search query
+  -> Chroma similarity_search (top 2 document chunks)
+  -> context with source labels
+  -> answer_prompt with context + chat history + current question
+  -> configured chat model via llm.invoke
+  -> answer text plus source labels
+  -> Streamlit assistant bubble and saved session history

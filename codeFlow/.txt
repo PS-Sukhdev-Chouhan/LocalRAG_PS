@@ -1,0 +1,301 @@
+﻿LocalRAG_PS â€” complete code flow for 3_chatbot.py
+==================================================
+
+This guide explains how to start the chatbot, what the first lines of the
+project file mean, what appears in the browser, and how a question moves from
+the Streamlit UI through retrieval and answer generation.
+
+
+1. Open the project and prepare Python
+--------------------------------------
+
+Open PowerShell in the project root: the folder containing 3_chatbot.py,
+requirements.txt, .env, and venv/.
+
+This repository already has a venv/ folder. Use its executables directly so
+that the correct environment is used, even if PowerShell activation is blocked:
+
+    .\venv\Scripts\python.exe -m pip install -r requirements.txt
+
+If the virtual environment does not exist yet, create it first:
+
+    py -m venv venv
+    .\venv\Scripts\python.exe -m pip install -r requirements.txt
+
+The earlier command `python 3_chatbot.py` uses whichever Python is first on
+PATH. In this environment it failed with `ModuleNotFoundError: No module named
+'streamlit'`. Installing requirements into venv and using that environment
+addresses the Python package side of startup.
+
+The chatbot also expects Ollama to be installed and running, with the model
+names configured in .env already available to Ollama. For example, when those
+are the configured model names:
+
+    ollama pull nomic-embed-text
+    ollama pull llama3.1
+
+Do not put credentials in source code. Keep configuration in the ignored
+project-root .env file.
+
+
+2. Configure the app
+--------------------
+
+At minimum, .env needs the following settings, consistent with the process
+that populated Chroma:
+
+    EMBEDDING_MODEL=nomic-embed-text
+    CHAT_MODEL=llama3.1
+    MODEL_PROVIDER=ollama
+    DATABASE_LOCATION=./chroma_db
+    COLLECTION_NAME=localrag
+
+`EMBEDDING_MODEL` must be the same model used when documents were added to the
+vector database. `DATABASE_LOCATION` and `COLLECTION_NAME` must point to the
+same Chroma data populated by ingestion or synchronization. This chatbot does
+not scrape source material or create the document index when it starts.
+
+
+3. Start Streamlit
+------------------
+
+From the project root, run:
+
+    .\venv\Scripts\streamlit.exe run 3_chatbot.py
+
+Alternatively, after activating venv in PowerShell, run:
+
+    streamlit run 3_chatbot.py
+
+Streamlit starts a local web server and prints a URL, normally
+http://localhost:8501. Open that URL in a browser. Streamlit runs
+3_chatbot.py to create the page and respond to browser interactions. The file
+is an app script; `streamlit run` is the intended command, rather than plain
+`python 3_chatbot.py`.
+
+
+4. What is the first line of project code?
+-----------------------------------------
+
+The first line of 3_chatbot.py is:
+
+    # import basics
+
+This is a Python comment. The `#` tells Python to ignore the rest of that
+line, so it does not import a module or execute any action. It is a heading
+for the basic imports that follow. The first executable statement is:
+
+    import os
+
+It imports Python's standard `os` module. This file uses `os.getenv(...)` to
+read model and Chroma settings from environment variables populated from .env.
+
+The imports immediately following it provide:
+
+- `PureWindowsPath`, `unquote`, and `urlparse`: parse source metadata and show
+  short file names for local-file sources.
+- `load_dotenv`: read the project's .env values into the process environment.
+- `streamlit as st`: construct the browser UI and preserve session state.
+- LangChain's `Chroma` and `OllamaEmbeddings`: retrieve relevant text chunks
+  from the persistent vector database using the configured embedding model.
+- `init_chat_model`: initialize the configured response-generation model.
+- `AIMessage`, `HumanMessage`, `ChatPromptTemplate`, and
+  `MessagesPlaceholder`: represent conversation turns and assemble the model
+  prompt.
+
+
+5. Startup code creates backend connections
+-------------------------------------------
+
+The first configuration call is:
+
+    load_dotenv()
+
+It loads the project-root .env file so calls such as
+`os.getenv("EMBEDDING_MODEL")` can read those settings.
+
+Next, the app creates the embedding function and opens the Chroma collection:
+
+    embeddings = OllamaEmbeddings(model=os.getenv("EMBEDDING_MODEL"))
+    vector_store = Chroma(
+        collection_name=os.getenv("COLLECTION_NAME"),
+        embedding_function=embeddings,
+        persist_directory=os.getenv("DATABASE_LOCATION"),
+    )
+
+When a question is searched, the embedding function turns it into a vector.
+Chroma compares that vector with stored document vectors in the configured
+collection. The database must already exist and be populated for meaningful
+answers.
+
+Then the response model is initialized:
+
+    llm = init_chat_model(
+        os.getenv("CHAT_MODEL"),
+        model_provider=os.getenv("MODEL_PROVIDER"),
+        temperature=0,
+    )
+
+`temperature=0` requests more consistent, less variable responses. With the
+example settings, LangChain uses the Ollama provider and the local chat model.
+
+
+6. The prompt defines how answers should behave
+-----------------------------------------------
+
+`answer_prompt` is a `ChatPromptTemplate` with three parts:
+
+    system: instructions plus {context}
+    chat history: {chat_history}
+    human: {input}
+
+The system instructions say to answer about the supplied context, use only
+that context, keep the answer concise, and say "I don't know" if the context
+does not contain the answer. The context includes source labels so the model
+can identify supporting material. The history lets it interpret follow-up
+questions in the same browser session; the current question is passed in
+`input`.
+
+
+7. What the browser UI renders
+------------------------------
+
+The UI setup is near the bottom of 3_chatbot.py:
+
+    st.set_page_config(page_title="Local RAG Chatbot", page_icon="...")
+    st.title("... Local RAG Chatbot")
+    user_question = st.chat_input("How are you?")
+
+The page shows the title â€œLocal RAG Chatbotâ€, a chat transcript area, and a
+chat input with the placeholder â€œHow are you?â€. The title and icon contain
+emoji characters; their appearance depends on the file's text encoding and
+browser font. No separate pages, upload control, or settings panel are defined
+in this script.
+
+Before showing the input, the script reads `st.session_state.messages` and
+renders saved `HumanMessage` turns as user bubbles and `AIMessage` turns as
+assistant bubbles. If this is a new browser session, it creates an empty
+message list. This session state lets the transcript survive Streamlit's
+script reruns for that session.
+
+
+8. Interaction: submitted question to retrieved context
+-------------------------------------------------------
+
+When a user submits text in `st.chat_input`, Streamlit reruns the script and
+`user_question` contains the submitted text. The `if user_question:` block:
+
+1. Renders the submitted question in a user chat bubble.
+2. Copies the existing message list into `chat_history`, before adding the
+   current turn. Thus `chat_history` contains earlier turns, not a duplicate
+   of the current question.
+3. Saves the current turn as `HumanMessage(user_question)` in session state.
+4. Calls `answer_question(user_question, chat_history)`.
+
+The retrieval step inside `answer_question` is:
+
+    retrieved_docs = vector_store.similarity_search(question, k=2)
+
+This asks Chroma for the two closest chunks. Chroma uses the configured
+embedding function to embed the question, then searches the stored vectors.
+If it returns no documents, the function returns `I don't know.` without
+calling the chat model.
+
+For returned documents, the function reads `doc.page_content` and the
+`doc.metadata["source"]` value. A local path or `file://` URI is shortened to
+its file name; a web URL is preserved. The pieces are assembled into text like:
+
+    Source: report.csv
+    Content: ...retrieved document text...
+
+Those source/content blocks form `{context}` in the prompt.
+
+
+9. Interaction: context and history to model, then answer to UI
+--------------------------------------------------------------
+
+The function combines the question, old conversation turns, and retrieved
+context, then calls the model:
+
+    response = llm.invoke(
+        answer_prompt.format_messages(
+            input=question,
+            chat_history=chat_history,
+            context=context,
+        )
+    )
+
+The model returns a message. The code trims its text with
+`response.content.strip()`. If it is not "I don't know", the code appends
+source labels as `Source: ...` lines. The formatted answer string returns to
+the UI code, which renders it with `st.markdown` inside an assistant bubble
+and saves it as `AIMessage(ai_message)` in session state.
+
+On a later Streamlit rerun, the saved messages are replayed in order. The
+resulting request path is:
+
+    Browser chat input
+      -> st.chat_input / user_question
+      -> answer_question(question, earlier chat history)
+      -> Ollama embedding for the question
+      -> Chroma similarity_search (up to 2 chunks)
+      -> source labels and retrieved text as context
+      -> answer_prompt (context + prior turns + current question)
+      -> configured chat model through llm.invoke
+      -> answer and source labels
+      -> assistant bubble and saved session history
+
+
+10. Prepare data before asking questions
+----------------------------------------
+
+The chatbot only reads the Chroma collection. The project has separate ways
+to populate it:
+
+- For local CSV/Excel files, configure `LOCAL_FILES` and run
+  `.\venv\Scripts\python.exe csv_sync.py --once` from the project root.
+  `csv_sync.py` reads the configured files, creates document content and
+  embeddings, and incrementally updates the configured Chroma collection.
+- For the JSON Lines ingestion workflow, first run a scraper to write
+  `datasets/data.txt`, then run
+  `.\venv\Scripts\python.exe 2_chunking_embedding_ingestion.py`.
+  That script reads records, splits `raw_text` into overlapping chunks,
+  attaches source/title metadata, embeds them, and stores them in Chroma.
+- The scraper scripts `1_scraping_wikipedia.py` and
+  `1_scraping_wikipedia_free.py` create source data for the JSON Lines path.
+  Their exact behavior depends on `DATA_SOURCE` and the configured inputs.
+
+Both data preparation routes must use the same `EMBEDDING_MODEL`,
+`DATABASE_LOCATION`, and `COLLECTION_NAME` that the chatbot uses. These
+preparation scripts are not launched by `3_chatbot.py`.
+
+
+11. Common startup and answer checks
+------------------------------------
+
+- If Python says Streamlit is missing, install `requirements.txt` using
+  `venv\Scripts\python.exe` and start using `venv\Scripts\streamlit.exe`.
+- If Ollama calls fail, confirm the Ollama service is running and both model
+  names in .env are available locally.
+- If startup reports missing or incorrect model/database settings, check the
+  project-root .env and ensure it matches the ingestion configuration.
+- If answers are empty or irrelevant, confirm the collection has data, and
+  that ingestion and chatbot point to the same database, collection, and
+  embedding model.
+- Run commands from the project root so `.env` and relative paths resolve as
+  expected.
+
+
+Files involved
+--------------
+
+- `3_chatbot.py`: Streamlit UI, retrieval, prompt assembly, answer generation,
+  source labels, and per-session chat history.
+- `.env`: model, collection, and storage configuration (keep private).
+- `requirements.txt`: pinned Python packages, including Streamlit and the
+  LangChain/Chroma/Ollama integrations.
+- `chroma_db/`: persistent vector store when configured to this location.
+- `csv_sync.py` or `2_chunking_embedding_ingestion.py`: data indexing paths.
+- `datasets/data.txt`: JSON Lines input for the ingestion script.
+- `testData/`: sample local data folder referenced by the example setup.
+
